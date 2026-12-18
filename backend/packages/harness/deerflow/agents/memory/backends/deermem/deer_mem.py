@@ -263,10 +263,8 @@ class DeerMem(MemoryManager):
         if prepared is None:
             return
         filtered, signals = prepared
-        # Defense-in-depth: the emergency path always admits under backpressure
-        # (see _enqueue_locked), so QueueFull is not expected here -- but the
-        # emergency flush is invoked from summarization_hook, so a propagated
-        # exception would break summarization. Catch + log to be safe.
+        # A configured snapshot limit may reject this update. Summarization
+        # must still proceed even when memory extraction is overloaded.
         try:
             self._queue.add_nowait(
                 thread_id=thread_id,

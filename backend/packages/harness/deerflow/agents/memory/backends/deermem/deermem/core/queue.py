@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -40,13 +41,7 @@ _EMERGENCY_BACKLOG_WARNING_DEPTH = 32
 
 
 class QueueFull(Exception):
-    """Raised when a non-signal update is rejected under backpressure.
-
-    Signal-bearing updates (any detected signal) are always admitted so that
-    important memories are never shed; only non-signal updates are rejected
-    once ``queue_max_depth`` is reached. Callers may catch this to degrade
-    (e.g. fall back to a synchronous write on the emergency path).
-    """
+    """Raised when a normal update or compaction snapshot hits its respective limit."""
 
 
 def queue_key(
@@ -94,6 +89,7 @@ class MemoryUpdateQueue:
         self._config = config
         self._updater = updater
         self._items: list[ConversationContext] = []
+        self._inflight_snapshots = 0
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._timer_due_at: float | None = None
@@ -163,7 +159,8 @@ class MemoryUpdateQueue:
                 signals=frozenset(signals) if signals else frozenset(),
                 bypass_watermark=True,
             )
-            self._schedule_timer(0)
+            if not self._processing:
+                self._schedule_timer(0)
 
         logger.info("Memory update queued for immediate processing on thread %s, queue size: %d", thread_id, len(self._items))
 
@@ -192,10 +189,16 @@ class MemoryUpdateQueue:
             )
         # Backpressure: once depth reaches the cap, reject NEW non-signal normal
         # items. Same-key normal updates merge (do not grow depth); signal-bearing items
-        # and emergency (bypass) flushes are always admitted. Signals capture
+        # and emergency flushes bypass the normal limit. Signals capture
         # important memories, and the emergency path captures messages about to
         # be removed by summarization -- neither can be re-fed next turn, so
         # shedding them under load would lose data rather than merely defer it.
+        if bypass_watermark and self._config.emergency_queue_max_depth:
+            # The worker detaches a whole batch before the first extraction.
+            # Count it too, even when a slow call leaves the pending list empty.
+            depth = self._inflight_snapshots + sum(c.bypass_watermark for c in self._items)
+            if depth >= self._config.emergency_queue_max_depth:
+                raise QueueFull(f"emergency snapshot limit reached ({depth}); newest snapshot dropped")
         max_depth = self._config.queue_max_depth
         if max_depth > 0 and not bypass_watermark and not signals and existing is None and len(self._items) >= max_depth:
             raise QueueFull(f"memory update queue is full (depth {len(self._items)} >= {max_depth}); non-signal update for thread {thread_id} rejected")
@@ -301,12 +304,13 @@ class MemoryUpdateQueue:
                 return
 
             now = time.monotonic()
-            contexts_to_process = [c for c in self._items if not due_only or c.due_at <= now]
+            contexts_to_process = deque(c for c in self._items if not due_only or c.due_at <= now)
             if not contexts_to_process:
                 self._rearm_timer_locked()
                 return
             self._processing = True
             self._processing_thread = threading.current_thread()
+            self._inflight_snapshots = sum(c.bypass_watermark for c in contexts_to_process)
             self._items = [c for c in self._items if due_only and c.due_at > now]
 
         logger.info("Processing %d queued memory updates", len(contexts_to_process))
@@ -314,7 +318,11 @@ class MemoryUpdateQueue:
         succeeded = 0
         failed = 0
         try:
-            for context in contexts_to_process:
+            # Pop in arrival order so completed payloads do not stay alive
+            # until the slowest extraction in this batch finishes.
+            delay_between_updates = not skip_inter_item_delay and len(contexts_to_process) > 1
+            while contexts_to_process:
+                context = contexts_to_process.popleft()
                 try:
                     logger.info("Updating memory for thread %s (trace_id=%s)", context.thread_id, context.trace_id)
                     success = self._updater.update_memory(
@@ -341,11 +349,16 @@ class MemoryUpdateQueue:
                     failed += 1
                     logger.error("Error updating memory for thread %s (trace_id=%s): %s", context.thread_id, context.trace_id, e)
 
+                if context.bypass_watermark:
+                    with self._lock:
+                        self._inflight_snapshots -= 1
+                del context
+
                 # Small delay between updates to avoid rate limiting.
                 # Skipped on the shutdown-drain path, which races a bounded
                 # timeout and should spend that budget on LLM calls, not on
                 # sleeping between items.
-                if not skip_inter_item_delay and len(contexts_to_process) > 1:
+                if delay_between_updates:
                     time.sleep(0.5)
         finally:
             # Summary count disambiguates "drained" (queue emptied) from "saved"
@@ -355,6 +368,7 @@ class MemoryUpdateQueue:
             if succeeded or failed:
                 logger.info("Memory update batch done: %d succeeded, %d failed", succeeded, failed)
             with self._lock:
+                self._inflight_snapshots = 0
                 self._processing = False
                 self._processing_thread = None
                 # Reschedule inside the lock: ``_schedule_timer`` read-cancels-
@@ -524,8 +538,7 @@ class MemoryUpdateQueue:
                 self._timer.cancel()
                 self._timer = None
             self._items = []
-            self._processing = False
-            self._processing_thread = None
+            # A detached batch still owns its slots and the serial worker.
             self._reprocess_pending = False
 
     @property

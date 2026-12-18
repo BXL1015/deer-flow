@@ -157,6 +157,11 @@ class DeerMemConfig(BaseModel):
         ge=0,
         description=("Backpressure cap on pending items. 0 = unlimited. When the cap is reached, new non-signal updates are rejected (QueueFull); signal updates are always admitted so important memories are never shed."),
     )
+    emergency_queue_max_depth: int = Field(
+        default=0,
+        ge=0,
+        description="Maximum pending and in-flight compaction snapshots per queue. 0 = unlimited. At capacity the newest snapshot is dropped with a warning.",
+    )
     # ── Facts ────────────────────────────────────────────────────────────
     max_facts: int = Field(default=100, ge=10, le=500, description="Maximum number of facts to store.")
     fact_eviction_policy: Literal["confidence", "hybrid-v1"] = Field(

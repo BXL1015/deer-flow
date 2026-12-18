@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
-from deerflow.agents.memory.backends.deermem.deermem.core.queue import MemoryUpdateQueue
+from deerflow.agents.memory.backends.deermem.deermem.core.queue import MemoryUpdateQueue, QueueFull
 
 MODULE = "deerflow.agents.memory.backends.deermem.deermem.core.queue"
 
@@ -17,9 +17,9 @@ def queue_factory():
     queues = []
     with patch(MODULE + ".threading.Timer"):
 
-        def make(max_depth=0):
+        def make(max_depth=0, snapshot_limit=0):
             updater = MagicMock(update_memory=MagicMock(return_value=True))
-            queue = MemoryUpdateQueue(DeerMemConfig(queue_max_depth=max_depth), updater)
+            queue = MemoryUpdateQueue(DeerMemConfig(queue_max_depth=max_depth, emergency_queue_max_depth=snapshot_limit), updater)
             queues.append(queue)
             return queue, updater
 
@@ -28,6 +28,50 @@ def queue_factory():
         finally:
             for queue in queues:
                 queue.clear()
+
+
+def test_snapshot_limit_counts_detached_batch_and_releases_failed_extractions(queue_factory):
+    queue, updater = queue_factory(snapshot_limit=2)
+    entered, release = threading.Event(), threading.Event()
+
+    def update(**kwargs):
+        if kwargs["thread_id"] == "first":
+            raise RuntimeError("extractor failed")
+        entered.set()
+        release.wait(10)
+        return False
+
+    updater.update_memory.side_effect = update
+    queue.add_nowait("first", ["one"])
+    queue.add_nowait("second", ["two"])
+    worker = threading.Thread(target=queue.flush, kwargs={"skip_inter_item_delay": True})
+    worker.start()
+    try:
+        assert entered.wait(10)
+        queue.clear()
+        assert queue.is_processing
+        queue.add_nowait("third", ["three"])
+        with pytest.raises(QueueFull, match="snapshot limit"):
+            queue.add_nowait("fourth", ["four"], signals=frozenset({"correction"}))
+        assert queue.pending_count == 1
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    queue.add_nowait("fifth", ["five"])
+    queue.flush(skip_inter_item_delay=True)
+    assert [call.kwargs["thread_id"] for call in updater.update_memory.call_args_list] == ["first", "second", "third", "fifth"]
+
+
+def test_snapshot_limit_excludes_normal_updates_and_releases_cancelled_entries(queue_factory):
+    queue, _ = queue_factory(snapshot_limit=1)
+    queue.add("thread", ["normal"])
+    queue.add_nowait("thread", ["snapshot"], agent_name="agent")
+    with pytest.raises(QueueFull):
+        queue.add_nowait("thread", ["next"], agent_name="agent")
+    assert queue.cancel_by_agent("agent") == 1
+    queue.add_nowait("thread", ["next"])
+    assert queue.pending_count == 2
 
 
 def _warnings(caplog):

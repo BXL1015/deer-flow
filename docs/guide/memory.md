@@ -38,6 +38,14 @@ snapshots and each doubling. These snapshots remain admitted beyond `queue_max_d
 and stay in memory until processing. Check extraction latency when warnings appear;
 process exit can still lose pending work.
 
+To limit memory pressure during slow extraction, set
+`memory.backend_config.emergency_queue_max_depth` to a positive integer.
+The limit counts queued and in-flight snapshots across all users of one queue.
+At capacity, DeerMem logs a warning and drops the incoming snapshot, including
+any signals it carries. Summarization continues, so those messages may be lost
+to long-term memory. The default (`0`) retains every snapshot. This limits
+snapshot count, not bytes; size the limit for the Pod's memory budget.
+
 Optional memory pre-screening and signal classification support TypeSafe (Jev)
 and OpenAI Decisions. With `combine: auto`, their different endpoint paths keep
 requests separate even behind the same gateway URL, model, and credentials.

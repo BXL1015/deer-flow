@@ -103,6 +103,17 @@ def test_add_swallows_queue_full_so_backpressure_does_not_break_caller(deermem_d
     assert dm._queue.pending_count == 1
 
 
+def test_snapshot_limit_logs_rejection_without_interrupting_compaction(deermem_data_dir, caplog):
+    dm = _deermem_with_fake_llm(backend_config={"storage_path": str(deermem_data_dir), "emergency_queue_max_depth": 1})
+    dm._queue._schedule_timer = lambda *a, **k: None
+    conversation = [HumanMessage("Please explain quantum computing in detail"), AIMessage("Quantum computing uses qubits and superposition.")]
+    dm.add_nowait("first", conversation)
+    dm.add_nowait("second", conversation)
+    assert dm._queue.pending_count == 1
+    assert "newest snapshot dropped" in caplog.text
+    assert "quantum computing" not in caplog.text
+
+
 def test_di_construction_owns_dependencies():
     dm = DeerMem(backend_config={"max_facts": 50, "storage_path": "/tmp/x"})
     assert dm._config.max_facts == 50
